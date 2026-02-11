@@ -8,7 +8,5 @@ quote-common = { path = "../quote-common" }
 rand = "0.8.5"
 log = "0.4"
 env_logger = "0.11"
-serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.0", features = ["full"] }
-futures-util = "0.3"
 clap = { version = "4.5", features = ["derive"] }
