@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "quote-server",
+    "quote-client",
+    "quote-common",
+]
+resolver = "2"
