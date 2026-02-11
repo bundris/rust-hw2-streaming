@@ -1,0 +1,129 @@
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc::{self, Receiver};
+use tokio::time::{Duration, Instant};
+use log::{info, warn, error};
+
+use crate::network::broadcaster::Broadcaster;
+use quote_common::StockQuote;
+use crate::tcp_handler;
+
+pub async fn start(addr: &str, broadcaster: Broadcaster, available_tickers: Vec<String>) {
+    let listener = TcpListener::bind(addr).await.expect("Could not bind TCP listener");
+    info!("Tokio-based TCP Server listening on {}", addr);
+
+    loop {
+        match listener.accept().await {
+            Ok((mut socket, peer_addr)) => {
+                let broadcaster_clone = broadcaster.clone();
+                let tickers_clone = available_tickers.clone();
+                info!("New TCP connection (tokio) from {}", peer_addr);
+
+                tokio::spawn(async move {
+                    info!("Started TCP handler task (tokio) for {}", peer_addr);
+                    
+                    let mut buffer = [0; 512];
+                    match socket.read(&mut buffer).await {
+                        Ok(n) if n > 0 => {
+                            let raw_command = String::from_utf8_lossy(&buffer[..n]);
+                            info!("Received command (tokio) from {}: {}", peer_addr, raw_command.trim());
+                            
+                            if let Some(mut cmd) = tcp_handler::parse_command(raw_command.trim()) {
+                                // Filter tickers and log unknown ones
+                                let mut valid_tickers = Vec::new();
+                                for ticker in cmd.tickers {
+                                    if tickers_clone.contains(&ticker) {
+                                        valid_tickers.push(ticker);
+                                    } else {
+                                        warn!("Unknown ticker requested from {}: {}", peer_addr, ticker);
+                                    }
+                                }
+                                
+                                if !valid_tickers.is_empty() {
+                                    cmd.tickers = valid_tickers;
+                                    handle_stream_command(cmd, broadcaster_clone).await;
+                                } else {
+                                    warn!("No valid tickers requested from {}, ignoring command", peer_addr);
+                                }
+                            }
+                        }
+                        Ok(_) => info!("TCP connection (tokio) closed by {}", peer_addr),
+                        Err(e) => error!("Failed to read from TCP stream (tokio) {}: {}", peer_addr, e),
+                    }
+                    info!("Finished TCP handler task (tokio) for {}", peer_addr);
+                });
+            }
+            Err(e) => error!("TCP connection (tokio) failed: {}", e),
+        }
+    }
+}
+
+async fn handle_stream_command(cmd: tcp_handler::StreamCommand, broadcaster: Broadcaster) {
+    let (std_tx, std_rx) = std::sync::mpsc::channel::<StockQuote>();
+    broadcaster.add_subscriber(std_tx);
+
+    let (tokio_tx, tokio_rx) = mpsc::channel::<StockQuote>(100);
+
+    info!("Starting UDP stream (tokio) to {} for tickers: {:?}", cmd.udp_addr, cmd.tickers);
+
+    // Мост из std в tokio
+    tokio::task::spawn_blocking(move || {
+        while let Ok(quote) = std_rx.recv() {
+            if tokio_tx.blocking_send(quote).is_err() {
+                break;
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        run_udp_stream(cmd.udp_addr, cmd.tickers, tokio_rx).await;
+    });
+}
+
+async fn run_udp_stream(udp_addr: String, filter_tickers: Vec<String>, mut rx: Receiver<StockQuote>) {
+    let socket = UdpSocket::bind("0.0.0.0:0").await.expect("Could not bind UDP socket");
+    
+    if let Err(e) = socket.connect(&udp_addr).await {
+        error!("Could not connect to UDP address (tokio) {}: {}", udp_addr, e);
+        return;
+    }
+
+    let mut last_ping = Instant::now();
+    let mut buf = [0; 10];
+
+    loop {
+        tokio::select! {
+            result = socket.recv(&mut buf) => {
+                match result {
+                    Ok(n) => {
+                        let msg = String::from_utf8_lossy(&buf[..n]);
+                        if msg.trim().to_lowercase() == "ping" {
+                            info!("Received Ping (tokio) from {:?}", udp_addr);
+                            last_ping = Instant::now();
+                        }
+                    }
+                    Err(e) => {
+                        error!("UDP receive error (tokio) for {}: {}", udp_addr, e);
+                        break;
+                    }
+                }
+            }
+            Some(quote) = rx.recv() => {
+                if filter_tickers.contains(&quote.ticker) {
+                    let msg = quote.to_string();
+                    if let Err(e) = socket.send(msg.as_bytes()).await {
+                        error!("UDP send error (tokio) for {}: {}", udp_addr, e);
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if last_ping.elapsed() > Duration::from_secs(5) {
+                    warn!("Keep-alive timeout (tokio) for (addr: {})", udp_addr);
+                    break;
+                }
+            }
+        }
+    }
+    info!("Stopped UDP stream (tokio) for {}", udp_addr);
+}
